@@ -217,3 +217,117 @@ int myls(int argc, char **argv)
     free_name_list(names, count);
     return status;
 }
+
+static int is_dot_or_dotdot(const char *name)
+{
+    return (strcmp(name, ".") == 0 || strcmp(name, "..") == 0);
+}
+
+static int mydu_walk(const char *path, unsigned long long *total_bytes)
+{
+    struct stat st;
+    DIR *dir;
+    struct dirent *entry;
+    int status = 0;
+
+    if (lstat(path, &st) != 0) {
+        fprintf(stderr, "mydu: cannot stat '%s': %s\n",
+                path, strerror(errno));
+        return 1;
+    }
+
+    if (S_ISLNK(st.st_mode)) {
+        return 0;
+    }
+
+    if (S_ISREG(st.st_mode)) {
+        if (st.st_size > 0) {
+            *total_bytes += (unsigned long long)st.st_size;
+        }
+        return 0;
+    }
+
+    if (!S_ISDIR(st.st_mode)) {
+        return 0;
+    }
+
+    dir = opendir(path);
+    if (dir == NULL) {
+        fprintf(stderr, "mydu: cannot open '%s': %s\n",
+                path, strerror(errno));
+        return 1;
+    }
+
+    for (;;) {
+        char *child_path;
+
+        errno = 0;
+        entry = readdir(dir);
+        if (entry == NULL) {
+            if (errno != 0) {
+                fprintf(stderr, "mydu: error reading '%s': %s\n",
+                        path, strerror(errno));
+                status = 1;
+            }
+            break;
+        }
+
+        if (is_dot_or_dotdot(entry->d_name)) {
+            continue;
+        }
+
+        child_path = join_path(path, entry->d_name);
+        if (child_path == NULL) {
+            fprintf(stderr, "mydu: out of memory\n");
+            status = 1;
+            break;
+        }
+
+        if (mydu_walk(child_path, total_bytes) != 0) {
+            status = 1;
+        }
+
+        free(child_path);
+    }
+
+    if (closedir(dir) != 0) {
+        fprintf(stderr, "mydu: error closing '%s': %s\n",
+                path, strerror(errno));
+        status = 1;
+    }
+
+    return status;
+}
+
+int mydu(int argc, char **argv)
+{
+    const char *target = ".";
+    int has_target = 0;
+    struct stat root_st;
+    unsigned long long total_bytes = 0;
+    int status;
+    int i;
+
+    for (i = 1; i < argc; i++) {
+        if (argv[i][0] == '-' && argv[i][1] != '\0') {
+            fprintf(stderr, "mydu: invalid option '%s'\n", argv[i]);
+            return 1;
+        }
+        if (has_target) {
+            fprintf(stderr, "mydu: too many arguments\n");
+            return 1;
+        }
+        target = argv[i];
+        has_target = 1;
+    }
+
+    if (lstat(target, &root_st) != 0) {
+        fprintf(stderr, "mydu: cannot stat '%s': %s\n",
+                target, strerror(errno));
+        return 1;
+    }
+
+    status = mydu_walk(target, &total_bytes);
+    printf("%llu bytes\t%s\n", total_bytes, target);
+    return status;
+}
