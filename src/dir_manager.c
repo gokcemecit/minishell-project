@@ -47,6 +47,54 @@ static char *join_path(const char *dir, const char *name)
     return path;
 }
 
+static int compare_names(const void *lhs, const void *rhs)
+{
+    const char *a = *(const char *const *)lhs;
+    const char *b = *(const char *const *)rhs;
+
+    return strcmp(a, b);
+}
+
+static void free_name_list(char **names, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        free(names[i]);
+    }
+    free(names);
+}
+
+static int append_name(char ***names, size_t *count, size_t *capacity,
+                       const char *name)
+{
+    char *copy;
+
+    if (*count == *capacity) {
+        size_t new_capacity = (*capacity == 0) ? 16 : (*capacity * 2);
+        char **grown;
+
+        if (new_capacity < *capacity) {
+            return -1;
+        }
+        grown = realloc(*names, new_capacity * sizeof(*grown));
+        if (grown == NULL) {
+            return -1;
+        }
+        *names = grown;
+        *capacity = new_capacity;
+    }
+
+    copy = strdup(name);
+    if (copy == NULL) {
+        return -1;
+    }
+
+    (*names)[*count] = copy;
+    (*count)++;
+    return 0;
+}
+
 static int print_entry(const char *full_path, const char *name, int classify)
 {
     struct stat st;
@@ -80,6 +128,10 @@ int myls(int argc, char **argv)
     int has_target = 0;
     DIR *dir;
     struct dirent *entry;
+    char **names = NULL;
+    size_t count = 0;
+    size_t capacity = 0;
+    size_t idx;
     int status = 0;
     int i;
 
@@ -114,8 +166,6 @@ int myls(int argc, char **argv)
     }
 
     for (;;) {
-        char *full_path;
-
         errno = 0;
         entry = readdir(dir);
         if (entry == NULL) {
@@ -131,18 +181,11 @@ int myls(int argc, char **argv)
             continue;
         }
 
-        full_path = join_path(target, entry->d_name);
-        if (full_path == NULL) {
+        if (append_name(&names, &count, &capacity, entry->d_name) != 0) {
             fprintf(stderr, "myls: out of memory\n");
             status = 1;
             break;
         }
-
-        if (print_entry(full_path, entry->d_name, classify) != 0) {
-            status = 1;
-        }
-
-        free(full_path);
     }
 
     if (closedir(dir) != 0) {
@@ -151,5 +194,26 @@ int myls(int argc, char **argv)
         status = 1;
     }
 
+    if (count > 1) {
+        qsort(names, count, sizeof(names[0]), compare_names);
+    }
+
+    for (idx = 0; idx < count; idx++) {
+        char *full_path = join_path(target, names[idx]);
+
+        if (full_path == NULL) {
+            fprintf(stderr, "myls: out of memory\n");
+            status = 1;
+            break;
+        }
+
+        if (print_entry(full_path, names[idx], classify) != 0) {
+            status = 1;
+        }
+
+        free(full_path);
+    }
+
+    free_name_list(names, count);
     return status;
 }
