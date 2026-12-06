@@ -54,17 +54,119 @@ static int copy_b(int in, int out, size_t bufsize)
     return (r == -1) ? -1 : 0;
 }
 
-/* usage: mycat_bench <A|B> <bufsize> <source> <target> */
-int mycat_bench(int argc, char **argv)
+/* Method C: one character per fgetc() and fputc() */
+static int copy_c(FILE *in, FILE *out)
+{
+    int c; /* int, not char: EOF (-1) must stay different from a real byte like 0xFF */
+
+    while ((c = fgetc(in)) != EOF) {
+        if (fputc(c, out) == EOF)
+            return -1;
+    }
+    return ferror(in) ? -1 : 0;
+}
+
+/* Method D: fread() and fwrite() with a buffer of bufsize bytes */
+static int copy_d(FILE *in, FILE *out, size_t bufsize)
+{
+    char *buf;
+    size_t r;
+
+    buf = malloc(bufsize);
+    if (buf == NULL)
+        return -1;
+    while ((r = fread(buf, 1, bufsize, in)) > 0) {
+        if (fwrite(buf, 1, r, out) != r) {
+            free(buf);
+            return -1;
+        }
+    }
+    free(buf);
+    return ferror(in) ? -1 : 0;
+}
+
+/* methods A and B: system calls with file descriptors */
+static int run_syscall(char method, size_t bufsize, const char *src, const char *dst)
 {
     int in, out, rc;
+
+    in = open(src, O_RDONLY);
+    if (in == -1) {
+        fprintf(stderr, "mycat_bench: %s: %s\n", src, strerror(errno));
+        return -1;
+    }
+    /* O_TRUNC: a target left from an earlier run is emptied and written again */
+    out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out == -1) {
+        fprintf(stderr, "mycat_bench: %s: %s\n", dst, strerror(errno));
+        close(in);
+        return -1;
+    }
+
+    if (method == 'A')
+        rc = copy_a(in, out);
+    else
+        rc = copy_b(in, out, bufsize);
+    if (rc == -1)
+        fprintf(stderr, "mycat_bench: copy failed: %s\n", strerror(errno));
+
+    close(in);
+    if (close(out) == -1) {
+        fprintf(stderr, "mycat_bench: %s: %s\n", dst, strerror(errno));
+        rc = -1;
+    }
+    return rc;
+}
+
+/* methods C and D: stdio with FILE * streams */
+static int run_stdio(char method, size_t bufsize, const char *src, const char *dst)
+{
+    FILE *in, *out;
+    int rc;
+
+    in = fopen(src, "rb");
+    if (in == NULL) {
+        fprintf(stderr, "mycat_bench: %s: %s\n", src, strerror(errno));
+        return -1;
+    }
+    /* "wb" also empties a target left from an earlier run */
+    out = fopen(dst, "wb");
+    if (out == NULL) {
+        fprintf(stderr, "mycat_bench: %s: %s\n", dst, strerror(errno));
+        fclose(in);
+        return -1;
+    }
+
+    if (method == 'C')
+        rc = copy_c(in, out);
+    else
+        rc = copy_d(in, out, bufsize);
+    /* check write errors before fclose: fflush pushes the stdio buffer into the file */
+    if (rc == 0 && (fflush(out) == EOF || ferror(out)))
+        rc = -1;
+    if (rc == -1)
+        fprintf(stderr, "mycat_bench: copy failed: %s\n", strerror(errno));
+
+    fclose(in);
+    if (fclose(out) == EOF) {
+        fprintf(stderr, "mycat_bench: %s: %s\n", dst, strerror(errno));
+        rc = -1;
+    }
+    return rc;
+}
+
+/* usage: mycat_bench <A|B|C|D> <bufsize> <source> <target> */
+int mycat_bench(int argc, char **argv)
+{
+    char method;
     long bufsize;
 
     if (argc != 5) {
-        fprintf(stderr, "usage: mycat_bench <A|B> <bufsize> <source> <target>\n");
+        fprintf(stderr, "usage: mycat_bench <A|B|C|D> <bufsize> <source> <target>\n");
         return -1;
     }
-    if (strcmp(argv[1], "A") != 0 && strcmp(argv[1], "B") != 0) {
+    method = argv[1][0];
+    if (argv[1][1] != '\0' || method < 'A' || method > 'D') {
         fprintf(stderr, "mycat_bench: unknown method: %s\n", argv[1]);
         return -1;
     }
@@ -74,30 +176,7 @@ int mycat_bench(int argc, char **argv)
         return -1;
     }
 
-    in = open(argv[3], O_RDONLY);
-    if (in == -1) {
-        fprintf(stderr, "mycat_bench: %s: %s\n", argv[3], strerror(errno));
-        return -1;
-    }
-    /* O_TRUNC: a target left from an earlier run is emptied and written again */
-    out = open(argv[4], O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (out == -1) {
-        fprintf(stderr, "mycat_bench: %s: %s\n", argv[4], strerror(errno));
-        close(in);
-        return -1;
-    }
-
-    if (strcmp(argv[1], "A") == 0)
-        rc = copy_a(in, out);
-    else
-        rc = copy_b(in, out, (size_t)bufsize);
-    if (rc == -1)
-        fprintf(stderr, "mycat_bench: copy failed: %s\n", strerror(errno));
-
-    close(in);
-    if (close(out) == -1) {
-        fprintf(stderr, "mycat_bench: %s: %s\n", argv[4], strerror(errno));
-        rc = -1;
-    }
-    return rc;
+    if (method == 'A' || method == 'B')
+        return run_syscall(method, (size_t)bufsize, argv[3], argv[4]);
+    return run_stdio(method, (size_t)bufsize, argv[3], argv[4]);
 }
