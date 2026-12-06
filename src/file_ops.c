@@ -3,6 +3,13 @@
 #include "file_ops.h"
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <string.h>
+#include <errno.h>
+
+static void perror_path(const char *cmd, const char *path)
+{
+    fprintf(stderr, "%s: %s: %s\n", cmd, path, strerror(errno));
+}
 
 int mylink(int argc, char **argv)
 {
@@ -11,7 +18,7 @@ int mylink(int argc, char **argv)
         return -1;
     }
     if (link(argv[1], argv[2]) == -1) {
-        perror("mylink");
+        perror_path("mylink", argv[1]);
         return -1;
     }
     return 0;
@@ -24,7 +31,7 @@ int mysymlink(int argc, char **argv)
         return -1;
     }
     if (symlink(argv[1], argv[2]) == -1) {
-        perror("mysymlink");
+        perror_path("mysymlink", argv[2]);
         return -1;
     }
     return 0;
@@ -41,7 +48,7 @@ int myreadlink(int argc, char **argv)
     }
     n = readlink(argv[1], buf, sizeof(buf) - 1);
     if (n == -1) {
-        perror("myreadlink");
+        perror_path("myreadlink", argv[1]);
         return -1;
     }
     buf[n] = '\0';
@@ -59,7 +66,7 @@ int mychmod(int argc, char **argv)
     }
     mode = (mode_t)strtol(argv[1], NULL, 8);
     if (chmod(argv[2], mode) == -1) {
-        perror("mychmod");
+        perror_path("mychmod", argv[2]);
         return -1;
     }
     return 0;
@@ -91,7 +98,7 @@ int myunlink(int argc, char **argv)
         return -1;
     }
     if (unlink(argv[1]) == -1) {
-        perror("myunlink");
+        perror_path("myunlink", argv[1]);
         return -1;
     }
     return 0;
