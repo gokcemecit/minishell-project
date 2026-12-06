@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include "bench.h"
 
 /* write() may write fewer bytes than asked (short write), so loop until all n bytes are written */
@@ -155,11 +156,60 @@ static int run_stdio(char method, size_t bufsize, const char *src, const char *d
     return rc;
 }
 
+/* check that the copy has the same size and the same bytes as the source */
+static int verify_copy(const char *src, const char *dst)
+{
+    struct stat s1, s2;
+    int a, b, rc = 0;
+    char buf1[8192], buf2[8192];
+    ssize_t r1, r2;
+
+    if (stat(src, &s1) == -1 || stat(dst, &s2) == -1) {
+        fprintf(stderr, "mycat_bench: verify: %s\n", strerror(errno));
+        return -1;
+    }
+    if (s1.st_size != s2.st_size) {
+        fprintf(stderr, "mycat_bench: verify: size differs (%lld vs %lld bytes)\n",
+                (long long)s1.st_size, (long long)s2.st_size);
+        return -1;
+    }
+
+    a = open(src, O_RDONLY);
+    b = open(dst, O_RDONLY);
+    if (a == -1 || b == -1) {
+        fprintf(stderr, "mycat_bench: verify: %s\n", strerror(errno));
+        if (a != -1)
+            close(a);
+        if (b != -1)
+            close(b);
+        return -1;
+    }
+    /* sizes are equal, so read both files in the same steps and compare each chunk */
+    while ((r1 = read(a, buf1, sizeof buf1)) > 0) {
+        r2 = read(b, buf2, (size_t)r1);
+        if (r2 != r1 || memcmp(buf1, buf2, (size_t)r1) != 0) {
+            fprintf(stderr, "mycat_bench: verify: content differs\n");
+            rc = -1;
+            break;
+        }
+    }
+    if (r1 == -1) {
+        fprintf(stderr, "mycat_bench: verify: %s\n", strerror(errno));
+        rc = -1;
+    }
+    close(a);
+    close(b);
+    if (rc == 0)
+        printf("mycat_bench: verify OK: %lld bytes, same content\n", (long long)s1.st_size);
+    return rc;
+}
+
 /* usage: mycat_bench <A|B|C|D> <bufsize> <source> <target> */
 int mycat_bench(int argc, char **argv)
 {
     char method;
     long bufsize;
+    int rc;
 
     if (argc != 5) {
         fprintf(stderr, "usage: mycat_bench <A|B|C|D> <bufsize> <source> <target>\n");
@@ -177,6 +227,10 @@ int mycat_bench(int argc, char **argv)
     }
 
     if (method == 'A' || method == 'B')
-        return run_syscall(method, (size_t)bufsize, argv[3], argv[4]);
-    return run_stdio(method, (size_t)bufsize, argv[3], argv[4]);
+        rc = run_syscall(method, (size_t)bufsize, argv[3], argv[4]);
+    else
+        rc = run_stdio(method, (size_t)bufsize, argv[3], argv[4]);
+    if (rc == -1)
+        return -1;
+    return verify_copy(argv[3], argv[4]);
 }
