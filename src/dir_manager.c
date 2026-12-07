@@ -389,8 +389,23 @@ static int is_dot_or_dotdot(const char *name)
     return (strcmp(name, ".") == 0 || strcmp(name, "..") == 0);
 }
 
+static void print_mydu_size(unsigned long long total_bytes, const char *target)
+{
+    const double kib = 1024.0;
+    const double mib = 1024.0 * 1024.0;
+
+    if (total_bytes >= 1024ULL * 1024ULL) {
+        printf("%llu bytes (%.2f MiB)\t%s\n",
+               total_bytes, (double)total_bytes / mib, target);
+    } else {
+        printf("%llu bytes (%.2f KiB)\t%s\n",
+               total_bytes, (double)total_bytes / kib, target);
+    }
+}
+
 static int mydu_scan_dir(const char *dir_path, unsigned long long *total_bytes,
-                         struct inode_set *seen, struct path_stack *pending)
+                         struct inode_set *seen, struct path_stack *pending,
+                         int track_hardlinks)
 {
     DIR *dir;
     struct dirent *entry;
@@ -444,11 +459,15 @@ static int mydu_scan_dir(const char *dir_path, unsigned long long *total_bytes,
         }
 
         if (S_ISREG(st.st_mode)) {
-            added = inode_set_add(seen, st.st_dev, st.st_ino);
-            if (added < 0) {
-                fprintf(stderr, "mydu: out of memory\n");
-                status = 1;
-            } else if (added > 0 && st.st_size > 0) {
+            if (track_hardlinks) {
+                added = inode_set_add(seen, st.st_dev, st.st_ino);
+                if (added < 0) {
+                    fprintf(stderr, "mydu: out of memory\n");
+                    status = 1;
+                } else if (added > 0 && st.st_size > 0) {
+                    *total_bytes += (unsigned long long)st.st_size;
+                }
+            } else if (st.st_size > 0) {
                 *total_bytes += (unsigned long long)st.st_size;
             }
             free(child_path);
@@ -489,7 +508,7 @@ static int mydu_scan_dir(const char *dir_path, unsigned long long *total_bytes,
 
 static int mydu_walk_bounded(const char *root_path, const struct stat *root_st,
                              unsigned long long *total_bytes,
-                             struct inode_set *seen)
+                             struct inode_set *seen, int track_hardlinks)
 {
     struct path_stack pending;
     char *root_copy;
@@ -501,12 +520,16 @@ static int mydu_walk_bounded(const char *root_path, const struct stat *root_st,
     }
 
     if (S_ISREG(root_st->st_mode)) {
-        added = inode_set_add(seen, root_st->st_dev, root_st->st_ino);
-        if (added < 0) {
-            fprintf(stderr, "mydu: out of memory\n");
-            return 1;
-        }
-        if (added > 0 && root_st->st_size > 0) {
+        if (track_hardlinks) {
+            added = inode_set_add(seen, root_st->st_dev, root_st->st_ino);
+            if (added < 0) {
+                fprintf(stderr, "mydu: out of memory\n");
+                return 1;
+            }
+            if (added > 0 && root_st->st_size > 0) {
+                *total_bytes += (unsigned long long)root_st->st_size;
+            }
+        } else if (root_st->st_size > 0) {
             *total_bytes += (unsigned long long)root_st->st_size;
         }
         return 0;
@@ -537,7 +560,8 @@ static int mydu_walk_bounded(const char *root_path, const struct stat *root_st,
     while (pending.count > 0) {
         char *cur_dir = path_stack_pop(&pending);
 
-        if (mydu_scan_dir(cur_dir, total_bytes, seen, &pending) != 0) {
+        if (mydu_scan_dir(cur_dir, total_bytes, seen, &pending,
+                          track_hardlinks) != 0) {
             status = 1;
         }
         free(cur_dir);
@@ -549,6 +573,7 @@ static int mydu_walk_bounded(const char *root_path, const struct stat *root_st,
 
 int mydu(int argc, char **argv)
 {
+    int track_hardlinks = 1;
     const char *target = ".";
     int has_target = 0;
     struct stat root_st;
@@ -558,16 +583,19 @@ int mydu(int argc, char **argv)
     int i;
 
     for (i = 1; i < argc; i++) {
-        if (argv[i][0] == '-' && argv[i][1] != '\0') {
+        if (strcmp(argv[i], "-n") == 0) {
+            track_hardlinks = 0;
+        } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "mydu: invalid option '%s'\n", argv[i]);
             return 1;
+        } else {
+            if (has_target) {
+                fprintf(stderr, "mydu: too many arguments\n");
+                return 1;
+            }
+            target = argv[i];
+            has_target = 1;
         }
-        if (has_target) {
-            fprintf(stderr, "mydu: too many arguments\n");
-            return 1;
-        }
-        target = argv[i];
-        has_target = 1;
     }
 
     if (lstat(target, &root_st) != 0) {
@@ -577,8 +605,9 @@ int mydu(int argc, char **argv)
     }
 
     inode_set_init(&seen);
-    status = mydu_walk_bounded(target, &root_st, &total_bytes, &seen);
+    status = mydu_walk_bounded(target, &root_st, &total_bytes, &seen,
+                               track_hardlinks);
     inode_set_free(&seen);
-    printf("%llu bytes\t%s\n", total_bytes, target);
+    print_mydu_size(total_bytes, target);
     return status;
 }
