@@ -4,6 +4,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -218,16 +219,125 @@ int myls(int argc, char **argv)
     return status;
 }
 
+struct inode_entry {
+    dev_t dev;
+    ino_t ino;
+    unsigned char used;
+};
+
+struct inode_set {
+    struct inode_entry *buckets;
+    size_t capacity;
+    size_t count;
+};
+
+static void inode_set_init(struct inode_set *set)
+{
+    set->buckets = NULL;
+    set->capacity = 0;
+    set->count = 0;
+}
+
+static void inode_set_free(struct inode_set *set)
+{
+    free(set->buckets);
+    set->buckets = NULL;
+    set->capacity = 0;
+    set->count = 0;
+}
+
+static size_t hash_inode(dev_t dev, ino_t ino)
+{
+    uint64_t h = ((uint64_t)dev * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)ino;
+
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return (size_t)h;
+}
+
+static int inode_set_grow(struct inode_set *set)
+{
+    size_t new_capacity = (set->capacity == 0) ? 64 : (set->capacity * 2);
+    struct inode_entry *new_buckets;
+    size_t mask;
+    size_t i;
+
+    if (new_capacity <= set->capacity ||
+        new_capacity > SIZE_MAX / sizeof(*new_buckets)) {
+        return -1;
+    }
+
+    new_buckets = calloc(new_capacity, sizeof(*new_buckets));
+    if (new_buckets == NULL) {
+        return -1;
+    }
+
+    mask = new_capacity - 1;
+    for (i = 0; i < set->capacity; i++) {
+        if (set->buckets[i].used) {
+            size_t slot = hash_inode(set->buckets[i].dev,
+                                     set->buckets[i].ino) & mask;
+
+            while (new_buckets[slot].used) {
+                slot = (slot + 1) & mask;
+            }
+            new_buckets[slot] = set->buckets[i];
+        }
+    }
+
+    free(set->buckets);
+    set->buckets = new_buckets;
+    set->capacity = new_capacity;
+    return 0;
+}
+
+/*
+ * Returns 1 if (dev, ino) was inserted for the first time,
+ * 0 if it was already present, or -1 on allocation failure.
+ */
+static int inode_set_add(struct inode_set *set, dev_t dev, ino_t ino)
+{
+    size_t mask;
+    size_t slot;
+
+    if (set->capacity == 0 || (set->count + 1) * 10 >= set->capacity * 7) {
+        if (inode_set_grow(set) != 0) {
+            return -1;
+        }
+    }
+
+    mask = set->capacity - 1;
+    slot = hash_inode(dev, ino) & mask;
+
+    while (set->buckets[slot].used) {
+        if (set->buckets[slot].dev == dev && set->buckets[slot].ino == ino) {
+            return 0;
+        }
+        slot = (slot + 1) & mask;
+    }
+
+    set->buckets[slot].dev = dev;
+    set->buckets[slot].ino = ino;
+    set->buckets[slot].used = 1;
+    set->count++;
+    return 1;
+}
+
 static int is_dot_or_dotdot(const char *name)
 {
     return (strcmp(name, ".") == 0 || strcmp(name, "..") == 0);
 }
 
-static int mydu_walk(const char *path, unsigned long long *total_bytes)
+static int mydu_walk(const char *path, unsigned long long *total_bytes,
+                     struct inode_set *seen)
 {
     struct stat st;
     DIR *dir;
     struct dirent *entry;
+    int added;
     int status = 0;
 
     if (lstat(path, &st) != 0) {
@@ -241,13 +351,27 @@ static int mydu_walk(const char *path, unsigned long long *total_bytes)
     }
 
     if (S_ISREG(st.st_mode)) {
-        if (st.st_size > 0) {
+        added = inode_set_add(seen, st.st_dev, st.st_ino);
+        if (added < 0) {
+            fprintf(stderr, "mydu: out of memory\n");
+            return 1;
+        }
+        if (added > 0 && st.st_size > 0) {
             *total_bytes += (unsigned long long)st.st_size;
         }
         return 0;
     }
 
     if (!S_ISDIR(st.st_mode)) {
+        return 0;
+    }
+
+    added = inode_set_add(seen, st.st_dev, st.st_ino);
+    if (added < 0) {
+        fprintf(stderr, "mydu: out of memory\n");
+        return 1;
+    }
+    if (added == 0) {
         return 0;
     }
 
@@ -283,7 +407,7 @@ static int mydu_walk(const char *path, unsigned long long *total_bytes)
             break;
         }
 
-        if (mydu_walk(child_path, total_bytes) != 0) {
+        if (mydu_walk(child_path, total_bytes, seen) != 0) {
             status = 1;
         }
 
@@ -304,6 +428,7 @@ int mydu(int argc, char **argv)
     const char *target = ".";
     int has_target = 0;
     struct stat root_st;
+    struct inode_set seen;
     unsigned long long total_bytes = 0;
     int status;
     int i;
@@ -327,7 +452,9 @@ int mydu(int argc, char **argv)
         return 1;
     }
 
-    status = mydu_walk(target, &total_bytes);
+    inode_set_init(&seen);
+    status = mydu_walk(target, &total_bytes, &seen);
+    inode_set_free(&seen);
     printf("%llu bytes\t%s\n", total_bytes, target);
     return status;
 }
