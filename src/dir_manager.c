@@ -326,71 +326,94 @@ static int inode_set_add(struct inode_set *set, dev_t dev, ino_t ino)
     return 1;
 }
 
+struct path_stack {
+    char **items;
+    size_t count;
+    size_t capacity;
+};
+
+static void path_stack_init(struct path_stack *stack)
+{
+    stack->items = NULL;
+    stack->count = 0;
+    stack->capacity = 0;
+}
+
+static void path_stack_free(struct path_stack *stack)
+{
+    size_t i;
+
+    for (i = 0; i < stack->count; i++) {
+        free(stack->items[i]);
+    }
+    free(stack->items);
+    stack->items = NULL;
+    stack->count = 0;
+    stack->capacity = 0;
+}
+
+static int path_stack_push(struct path_stack *stack, char *owned_path)
+{
+    if (stack->count == stack->capacity) {
+        size_t new_capacity = (stack->capacity == 0) ? 32 : (stack->capacity * 2);
+        char **grown;
+
+        if (new_capacity <= stack->capacity ||
+            new_capacity > SIZE_MAX / sizeof(*grown)) {
+            return -1;
+        }
+        grown = realloc(stack->items, new_capacity * sizeof(*grown));
+        if (grown == NULL) {
+            return -1;
+        }
+        stack->items = grown;
+        stack->capacity = new_capacity;
+    }
+
+    stack->items[stack->count] = owned_path;
+    stack->count++;
+    return 0;
+}
+
+static char *path_stack_pop(struct path_stack *stack)
+{
+    if (stack->count == 0) {
+        return NULL;
+    }
+    stack->count--;
+    return stack->items[stack->count];
+}
+
 static int is_dot_or_dotdot(const char *name)
 {
     return (strcmp(name, ".") == 0 || strcmp(name, "..") == 0);
 }
 
-static int mydu_walk(const char *path, unsigned long long *total_bytes,
-                     struct inode_set *seen)
+static int mydu_scan_dir(const char *dir_path, unsigned long long *total_bytes,
+                         struct inode_set *seen, struct path_stack *pending)
 {
-    struct stat st;
     DIR *dir;
     struct dirent *entry;
-    int added;
     int status = 0;
 
-    if (lstat(path, &st) != 0) {
-        fprintf(stderr, "mydu: cannot stat '%s': %s\n",
-                path, strerror(errno));
-        return 1;
-    }
-
-    if (S_ISLNK(st.st_mode)) {
-        return 0;
-    }
-
-    if (S_ISREG(st.st_mode)) {
-        added = inode_set_add(seen, st.st_dev, st.st_ino);
-        if (added < 0) {
-            fprintf(stderr, "mydu: out of memory\n");
-            return 1;
-        }
-        if (added > 0 && st.st_size > 0) {
-            *total_bytes += (unsigned long long)st.st_size;
-        }
-        return 0;
-    }
-
-    if (!S_ISDIR(st.st_mode)) {
-        return 0;
-    }
-
-    added = inode_set_add(seen, st.st_dev, st.st_ino);
-    if (added < 0) {
-        fprintf(stderr, "mydu: out of memory\n");
-        return 1;
-    }
-    if (added == 0) {
-        return 0;
-    }
-
-    dir = opendir(path);
+    dir = opendir(dir_path);
     if (dir == NULL) {
         fprintf(stderr, "mydu: cannot open '%s': %s\n",
-                path, strerror(errno));
+                dir_path, strerror(errno));
         return 1;
     }
 
     for (;;) {
         char *child_path;
+        struct stat st;
+        int added;
 
         errno = 0;
         entry = readdir(dir);
         if (entry == NULL) {
             if (errno != 0) {
                 fprintf(stderr, "mydu: error reading '%s': %s\n",
-                        path, strerror(errno));
+                        dir_path, strerror(errno));
                 status = 1;
             }
             break;
@@ -400,15 +423,56 @@ static int mydu_walk(const char *path, unsigned long long *total_bytes,
             continue;
         }
 
-        child_path = join_path(path, entry->d_name);
+        child_path = join_path(dir_path, entry->d_name);
         if (child_path == NULL) {
             fprintf(stderr, "mydu: out of memory\n");
             status = 1;
-            break;
+            continue;
         }
 
-        if (mydu_walk(child_path, total_bytes, seen) != 0) {
+        if (lstat(child_path, &st) != 0) {
+            fprintf(stderr, "mydu: cannot stat '%s': %s\n",
+                    child_path, strerror(errno));
+            free(child_path);
             status = 1;
+            continue;
+        }
+
+        if (S_ISLNK(st.st_mode)) {
+            free(child_path);
+            continue;
+        }
+
+        if (S_ISREG(st.st_mode)) {
+            added = inode_set_add(seen, st.st_dev, st.st_ino);
+            if (added < 0) {
+                fprintf(stderr, "mydu: out of memory\n");
+                status = 1;
+            } else if (added > 0 && st.st_size > 0) {
+                *total_bytes += (unsigned long long)st.st_size;
+            }
+            free(child_path);
+            continue;
+        }
+
+        if (S_ISDIR(st.st_mode)) {
+            added = inode_set_add(seen, st.st_dev, st.st_ino);
+            if (added < 0) {
+                fprintf(stderr, "mydu: out of memory\n");
+                free(child_path);
+                status = 1;
+                continue;
+            }
+            if (added == 0) {
+                free(child_path);
+                continue;
+            }
+            if (path_stack_push(pending, child_path) != 0) {
+                fprintf(stderr, "mydu: out of memory\n");
+                free(child_path);
+                status = 1;
+            }
+            continue;
         }
 
         free(child_path);
@@ -416,10 +480,70 @@ static int mydu_walk(const char *path, unsigned long long *total_bytes,
 
     if (closedir(dir) != 0) {
         fprintf(stderr, "mydu: error closing '%s': %s\n",
-                path, strerror(errno));
+                dir_path, strerror(errno));
         status = 1;
     }
 
+    return status;
+}
+
+static int mydu_walk_bounded(const char *root_path, const struct stat *root_st,
+                             unsigned long long *total_bytes,
+                             struct inode_set *seen)
+{
+    struct path_stack pending;
+    char *root_copy;
+    int added;
+    int status = 0;
+
+    if (S_ISLNK(root_st->st_mode)) {
+        return 0;
+    }
+
+    if (S_ISREG(root_st->st_mode)) {
+        added = inode_set_add(seen, root_st->st_dev, root_st->st_ino);
+        if (added < 0) {
+            fprintf(stderr, "mydu: out of memory\n");
+            return 1;
+        }
+        if (added > 0 && root_st->st_size > 0) {
+            *total_bytes += (unsigned long long)root_st->st_size;
+        }
+        return 0;
+    }
+
+    if (!S_ISDIR(root_st->st_mode)) {
+        return 0;
+    }
+
+    added = inode_set_add(seen, root_st->st_dev, root_st->st_ino);
+    if (added < 0) {
+        fprintf(stderr, "mydu: out of memory\n");
+        return 1;
+    }
+    if (added == 0) {
+        return 0;
+    }
+
+    path_stack_init(&pending);
+    root_copy = strdup(root_path);
+    if (root_copy == NULL || path_stack_push(&pending, root_copy) != 0) {
+        free(root_copy);
+        path_stack_free(&pending);
+        fprintf(stderr, "mydu: out of memory\n");
+        return 1;
+    }
+
+    while (pending.count > 0) {
+        char *cur_dir = path_stack_pop(&pending);
+
+        if (mydu_scan_dir(cur_dir, total_bytes, seen, &pending) != 0) {
+            status = 1;
+        }
+        free(cur_dir);
+    }
+
+    path_stack_free(&pending);
     return status;
 }
 
@@ -453,7 +577,7 @@ int mydu(int argc, char **argv)
     }
 
     inode_set_init(&seen);
-    status = mydu_walk(target, &total_bytes, &seen);
+    status = mydu_walk_bounded(target, &root_st, &total_bytes, &seen);
     inode_set_free(&seen);
     printf("%llu bytes\t%s\n", total_bytes, target);
     return status;
