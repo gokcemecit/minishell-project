@@ -162,6 +162,11 @@ static int parse_line(char *line, char *buffer,
             if (r->filename == NULL)
                 return -1;
 
+            if (r->filename[0] == '\0'){
+                fprintf(stderr, "Empty redirection filename\n");
+                return -1;
+            }
+
             (*redir_count)++;
         }
         else{
@@ -182,6 +187,28 @@ static int parse_line(char *line, char *buffer,
 
     argv[argc] = NULL;
     return argc;
+}
+
+static int is_builtin(const char *cmd){
+    const char *builtins[] = {
+        "myls",
+        "mydu",
+        "mylink",
+        "mysymlink",
+        "myreadlink",
+        "mychmod",
+        "myumask",
+        "myunlink",
+        "mycat_bench",
+        NULL
+    };
+
+    for (int i = 0; builtins[i] != NULL; i++){
+        if (strcmp(cmd, builtins[i]) == 0)
+            return 1;
+    }
+
+    return 0;
 }
 
 static int dispatch_builtin(int argc, char **argv){
@@ -275,12 +302,28 @@ void shell_loop(void){
             continue;
         }
 
-        if (strcmp(argv[0], "exit") == 0)
-            break;
+        if (strcmp(argv[0], "exit") == 0){
+            if (redir_count > 0)
+            {
+                fprintf(stderr,
+                        "Exit redirection not supported\n");
+                continue;
+            }
 
-        if (!dispatch_builtin(argc, argv))
+            break;
+        }
+
+        if (is_builtin(argv[0])){
+            if (redir_count > 0){
+                fprintf(stderr,
+                        "Builtin redirection not supported\n");
+                continue;
+            }
+
+            dispatch_builtin(argc, argv);
+        }
+        else{
             run_external(argv, redirs, redir_count);
-        else if (redir_count > 0)
-            fprintf(stderr, "Builtin redirection not supported\n");
+        }
     }
 }
