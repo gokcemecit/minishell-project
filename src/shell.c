@@ -1,5 +1,8 @@
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <errno.h>
 #include "shell.h"
 #include "dir_manager.h"
 #include "file_ops.h"
@@ -97,6 +100,28 @@ static int dispatch_builtin(int argc, char **argv){
     return 1;
 }
 
+static void run_external(char **argv){
+    pid_t pid = fork();
+
+    if (pid < 0){
+        perror("fork");
+        return;
+    }
+
+    if (pid == 0){
+        execvp(argv[0], argv);
+        perror(argv[0]);
+        _exit(127);
+    }
+
+    while (waitpid(pid, NULL, 0) == -1){
+        if (errno != EINTR){
+            perror("waitpid");
+            break;
+        }
+    }
+}
+
 void shell_loop(void){
     char line[1024];
     char *argv[MAX_ARGS];
@@ -121,6 +146,6 @@ void shell_loop(void){
             break;
 
         if (!dispatch_builtin(argc, argv))
-            printf("Unknown command: %s\n", argv[0]);
+            run_external(argv);
     }
 }
