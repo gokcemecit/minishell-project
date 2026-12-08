@@ -3,6 +3,9 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <ctype.h>
+#include <stdlib.h>
+#include <limits.h>
 #include "shell.h"
 #include "dir_manager.h"
 #include "file_ops.h"
@@ -49,6 +52,22 @@ static char *read_word(char **p, char **dest){
     return start;
 }
 
+static int read_fd(char **p){
+    char *end;
+    errno = 0;
+
+    long value = strtol(*p, &end, 10);
+
+    if (end == *p || errno == ERANGE ||
+        value < 0 || value > INT_MAX){
+        fprintf(stderr, "Invalid file descriptor\n");
+        return -1;
+    }
+
+    *p = end;
+    return (int)value;
+}
+
 static int parse_line(char *line, char *buffer,
                       char **argv, Redirection *redirs,
                       int *redir_count){
@@ -65,6 +84,19 @@ static int parse_line(char *line, char *buffer,
         if (*p == '\0')
             break;
 
+        int target_fd = -1;
+        char *q = p;
+
+        while (isdigit((unsigned char)*q))
+            q++;
+
+        if (q != p && *q == '>'){
+            target_fd = read_fd(&p);
+
+            if (target_fd == -1)
+                return -1;
+        }
+
         if (*p == '>' || *p == '<'){
             if (*redir_count >= MAX_REDIRS){
                 fprintf(stderr, "Too many redirections\n");
@@ -73,7 +105,38 @@ static int parse_line(char *line, char *buffer,
 
             Redirection *r = &redirs[*redir_count];
 
-            if (*p == '>' && *(p + 1) == '>'){
+            r->filename = NULL;
+            r->source_fd = -1;
+
+            if (target_fd == -1)
+                target_fd = (*p == '<') ? 0 : 1;
+
+            r->target_fd = target_fd;
+
+            if (*p == '>' && *(p + 1) == '&'){
+                r->op = ">&";
+                p += 2;
+
+                if (!isdigit((unsigned char)*p)){
+                    fprintf(stderr, "Missing source fd\n");
+                    return -1;
+                }
+
+                r->source_fd = read_fd(&p);
+
+                if (r->source_fd == -1)
+                    return -1;
+
+                if (*p != '\0' && *p != ' ' &&
+                    *p != '\t' && *p != '>' && *p != '<'){
+                    fprintf(stderr, "Invalid source fd\n");
+                    return -1;
+                }
+
+                (*redir_count)++;
+                continue;
+            }
+            else if (*p == '>' && *(p + 1) == '>'){
                 r->op = ">>";
                 p += 2;
             }
@@ -102,7 +165,8 @@ static int parse_line(char *line, char *buffer,
             (*redir_count)++;
         }
         else{
-            if (argc >= MAX_ARGS - 1){
+            if (argc >= MAX_ARGS - 1)
+            {
                 fprintf(stderr, "Too many arguments\n");
                 return -1;
             }
