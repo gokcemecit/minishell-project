@@ -7,13 +7,56 @@
 #include "dir_manager.h"
 #include "file_ops.h"
 #include "bench.h"
+#include "redirection.h"
+
 
 #define MAX_ARGS 128
+#define MAX_REDIRS 32
 
-static int parse_line(char *line, char **argv){
+static char *read_word(char **p, char **dest){
+    char *start = *dest;
+    char quote = '\0';
+
+    while (**p != '\0'){
+        char c = **p;
+
+        if (quote != '\0'){
+            if (c == quote)
+                quote = '\0';
+            else
+                *(*dest)++ = c;
+        }
+        else if (c == '\'' || c == '"'){
+            quote = c;
+        }
+        else if (c == ' ' || c == '\t' ||
+                 c == '>' || c == '<'){
+            break;
+        }
+        else{
+            *(*dest)++ = c;
+        }
+
+        (*p)++;
+    }
+
+    if (quote != '\0'){
+        fprintf(stderr, "Unclosed quote\n");
+        return NULL;
+    }
+
+    *(*dest)++ = '\0';
+    return start;
+}
+
+static int parse_line(char *line, char *buffer,
+                      char **argv, Redirection *redirs,
+                      int *redir_count){
     int argc = 0;
     char *p = line;
-    char quote;
+    char *dest = buffer;
+
+    *redir_count = 0;
 
     while (*p != '\0'){
         while (*p == ' ' || *p == '\t')
@@ -22,44 +65,55 @@ static int parse_line(char *line, char **argv){
         if (*p == '\0')
             break;
 
-        if (argc >= MAX_ARGS - 1){
-            fprintf(stderr, "Too many arguments\n");
-            return -1;
-        }
-
-        argv[argc++] = p;
-        char *dest = p;
-        quote = '\0';
-
-        while (*p != '\0'){
-            if (quote != '\0'){
-                if (*p == quote)
-                    quote = '\0';
-                else
-                    *dest++ = *p;
+        if (*p == '>' || *p == '<'){
+            if (*redir_count >= MAX_REDIRS){
+                fprintf(stderr, "Too many redirections\n");
+                return -1;
             }
-            else if (*p == '"' || *p == '\''){
-                quote = *p;
+
+            Redirection *r = &redirs[*redir_count];
+
+            if (*p == '>' && *(p + 1) == '>'){
+                r->op = ">>";
+                p += 2;
             }
-            else if (*p == ' ' || *p == '\t'){
-                break;
+            else if (*p == '>'){
+                r->op = ">";
+                p++;
             }
             else{
-                *dest++ = *p;
+                r->op = "<";
+                p++;
             }
 
-            p++;
+            while (*p == ' ' || *p == '\t')
+                p++;
+
+            if (*p == '\0' || *p == '>' || *p == '<'){
+                fprintf(stderr, "Missing redirection filename\n");
+                return -1;
+            }
+
+            r->filename = read_word(&p, &dest);
+
+            if (r->filename == NULL)
+                return -1;
+
+            (*redir_count)++;
         }
+        else{
+            if (argc >= MAX_ARGS - 1){
+                fprintf(stderr, "Too many arguments\n");
+                return -1;
+            }
 
-        if (quote != '\0'){
-            fprintf(stderr, "Unclosed quote\n");
-            return -1;
+            argv[argc] = read_word(&p, &dest);
+
+            if (argv[argc] == NULL)
+                return -1;
+
+            argc++;
         }
-
-        if (*p != '\0')
-            p++;
-
-        *dest = '\0';
     }
 
     argv[argc] = NULL;
@@ -100,7 +154,8 @@ static int dispatch_builtin(int argc, char **argv){
     return 1;
 }
 
-static void run_external(char **argv){
+static void run_external(char **argv, Redirection *redirs,
+                         int redir_count){
     pid_t pid = fork();
 
     if (pid < 0){
@@ -109,6 +164,9 @@ static void run_external(char **argv){
     }
 
     if (pid == 0){
+        if (apply_redirections(redirs, redir_count) == -1)
+            _exit(1);
+
         execvp(argv[0], argv);
         perror(argv[0]);
         _exit(127);
@@ -124,7 +182,10 @@ static void run_external(char **argv){
 
 void shell_loop(void){
     char line[1024];
+    char buffer[2048];
     char *argv[MAX_ARGS];
+    Redirection redirs[MAX_REDIRS];
+    int redir_count;
 
     while (1){
         printf("minishell> ");
@@ -137,15 +198,25 @@ void shell_loop(void){
 
         line[strcspn(line, "\n")] = '\0';
 
-        int argc = parse_line(line, argv);
+        int argc = parse_line(line, buffer, argv,
+                              redirs, &redir_count);
 
-        if (argc <= 0)
+        if (argc < 0)
             continue;
+
+        if (argc == 0){
+            if (redir_count > 0)
+                fprintf(stderr, "Missing command\n");
+
+            continue;
+        }
 
         if (strcmp(argv[0], "exit") == 0)
             break;
 
         if (!dispatch_builtin(argc, argv))
-            run_external(argv);
+            run_external(argv, redirs, redir_count);
+        else if (redir_count > 0)
+            fprintf(stderr, "Builtin redirection not supported\n");
     }
 }

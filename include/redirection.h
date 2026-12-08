@@ -1,6 +1,11 @@
 #ifndef REDIRECTION_H
 #define REDIRECTION_H
 
-int apply_redirections(char **argv);
+typedef struct{
+    char *op;
+    char *filename;
+}Redirection;
+
+int apply_redirections(Redirection *redirs, int count);
 
 #endif
