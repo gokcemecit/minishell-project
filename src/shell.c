@@ -1,6 +1,9 @@
 #include <stdio.h>
 #include <string.h>
 #include "shell.h"
+#include "dir_manager.h"
+#include "file_ops.h"
+#include "bench.h"
 
 #define MAX_ARGS 128
 
@@ -60,6 +63,40 @@ static int parse_line(char *line, char **argv){
     return argc;
 }
 
+static int dispatch_builtin(int argc, char **argv){
+    if (strcmp(argv[0], "myls") == 0)
+        myls(argc, argv);
+
+    else if (strcmp(argv[0], "mydu") == 0)
+        mydu(argc, argv);
+
+    else if (strcmp(argv[0], "mylink") == 0)
+        mylink(argc, argv);
+
+    else if (strcmp(argv[0], "mysymlink") == 0)
+        mysymlink(argc, argv);
+
+    else if (strcmp(argv[0], "myreadlink") == 0)
+        myreadlink(argc, argv);
+
+    else if (strcmp(argv[0], "mychmod") == 0)
+        mychmod(argc, argv);
+
+    else if (strcmp(argv[0], "myumask") == 0)
+        myumask(argc, argv);
+
+    else if (strcmp(argv[0], "myunlink") == 0)
+        myunlink(argc, argv);
+
+    else if (strcmp(argv[0], "mycat_bench") == 0)
+        mycat_bench(argc, argv);
+
+    else
+        return 0;
+
+    return 1;
+}
+
 void shell_loop(void){
     char line[1024];
     char *argv[MAX_ARGS];
@@ -83,7 +120,7 @@ void shell_loop(void){
         if (strcmp(argv[0], "exit") == 0)
             break;
 
-        for (int i = 0; i < argc; i++)
-            printf("argv[%d] = %s\n", i, argv[i]);
+        if (!dispatch_builtin(argc, argv))
+            printf("Unknown command: %s\n", argv[0]);
     }
 }
