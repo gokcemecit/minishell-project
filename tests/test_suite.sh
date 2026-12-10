@@ -126,6 +126,163 @@ else
 fi
 
 
+# Test 8: hard link
+
+echo "hello link" > "$TEST_DIR/a.txt"
+
+run_shell "mylink $TEST_DIR/a.txt $TEST_DIR/b.txt" > /dev/null
+
+inode_a=$(stat -c %i "$TEST_DIR/a.txt")
+inode_b=$(stat -c %i "$TEST_DIR/b.txt")
+links_a=$(stat -c %h "$TEST_DIR/a.txt")
+
+# a hard link has the same inode and the link count becomes 2
+if [ "$inode_a" = "$inode_b" ] && [ "$links_a" -eq 2 ]; then
+    pass "Hard link: same inode and link count 2"
+else
+    fail "Hard link: same inode and link count 2"
+fi
+
+# Test 9: symbolic link and readlink
+
+run_shell "mysymlink $TEST_DIR/a.txt $TEST_DIR/s.txt" "myreadlink $TEST_DIR/s.txt" > "$TEST_DIR/readlink.txt"
+
+if [ -L "$TEST_DIR/s.txt" ] && grep -q "$TEST_DIR/a.txt" "$TEST_DIR/readlink.txt"; then
+    pass "Symbolic link: myreadlink prints the target"
+else
+    fail "Symbolic link: myreadlink prints the target"
+fi
+
+# Test 10: chmod
+
+run_shell "mychmod 640 $TEST_DIR/a.txt" > /dev/null
+
+mode=$(stat -c %a "$TEST_DIR/a.txt")
+
+if [ "$mode" = "640" ]; then
+    pass "mychmod: file mode is 640"
+else
+    fail "mychmod: file mode is 640"
+fi
+
+# Test 11: umask
+
+run_shell 'myumask 077' "echo hi > $TEST_DIR/masked.txt" \
+          'myumask 022' "echo hi > $TEST_DIR/unmasked.txt" > /dev/null
+
+masked=$(stat -c %a "$TEST_DIR/masked.txt")
+unmasked=$(stat -c %a "$TEST_DIR/unmasked.txt")
+
+# 0666 without the 077 mask is 600, without the 022 mask is 644
+if [ "$masked" = "600" ] && [ "$unmasked" = "644" ]; then
+    pass "myumask: new files get mode 600 and 644"
+else
+    fail "myumask: new files get mode 600 and 644"
+fi
+
+# Test 12: open, unlink and read
+
+echo "still readable after unlink" > "$TEST_DIR/u.txt"
+
+# open the file before unlinking it, fd 3 stays open
+exec 3< "$TEST_DIR/u.txt"
+
+run_shell "myunlink $TEST_DIR/u.txt" > /dev/null
+
+# the name is gone from the directory, but fd 3 can still read the data
+if [ ! -e "$TEST_DIR/u.txt" ] && cat <&3 | grep -q 'still readable after unlink'; then
+    pass "Open-unlink-read: open fd still reads after myunlink"
+else
+    fail "Open-unlink-read: open fd still reads after myunlink"
+fi
+
+exec 3<&-
+
+
+# Test 13: benchmark, three-run time means for the E4 table
+
+# 20 MiB source file in the temp directory
+dd if=/dev/urandom of="$TEST_DIR/bench_src.bin" bs=1M count=20 status=none
+
+bench_ok=1
+
+echo
+echo "===== E4 Copy Performance (20 MiB source, time in seconds) ====="
+printf '%-24s %8s %8s %8s %8s %8s %8s\n' \
+       "Method / Buffer" "Run 1" "Run 2" "Run 3" "Mean" "User" "System"
+
+# method and buffer size pairs from the recommended E4 table, plus method C
+for bench_case in "A 1" "B 128" "B 1024" "B 8192" "B 65536" \
+                  "C 1" "D 128" "D 1024" "D 8192" "D 65536"; do
+    set -- $bench_case
+    method=$1
+    bufsize=$2
+    target="$TEST_DIR/bench_out_${method}.bin"
+    bench_cmd="mycat_bench $method $bufsize $TEST_DIR/bench_src.bin $target"
+
+    real_sum=0
+    user_sum=0
+    sys_sum=0
+    runs=""
+
+    for run in 1 2 3; do
+        # the time command writes "real user sys" to the time file
+        if [ -x /usr/bin/time ]; then
+            /usr/bin/time -f '%e %U %S' -o "$TEST_DIR/time.txt" \
+                sh -c "printf '%s\nexit\n' '$bench_cmd' | '$SHELL_BIN'" > /dev/null 2>&1
+        else
+            # fallback when /usr/bin/time is not installed: bash builtin time
+            TIMEFORMAT='%R %U %S'
+            { time sh -c "printf '%s\nexit\n' '$bench_cmd' | '$SHELL_BIN'" > /dev/null 2>&1 ; } \
+                2> "$TEST_DIR/time.txt"
+        fi
+
+        read real user sys < "$TEST_DIR/time.txt"
+
+        # every copy must have the same size and content as the source
+        if ! cmp -s "$TEST_DIR/bench_src.bin" "$target"; then
+            bench_ok=0
+        fi
+
+        runs="$runs $real"
+        real_sum=$(awk -v a="$real_sum" -v b="$real" 'BEGIN { printf "%.2f", a + b }')
+        user_sum=$(awk -v a="$user_sum" -v b="$user" 'BEGIN { printf "%.2f", a + b }')
+        sys_sum=$(awk -v a="$sys_sum" -v b="$sys" 'BEGIN { printf "%.2f", a + b }')
+    done
+
+    mean=$(awk -v a="$real_sum" 'BEGIN { printf "%.2f", a / 3 }')
+    user_mean=$(awk -v a="$user_sum" 'BEGIN { printf "%.2f", a / 3 }')
+    sys_mean=$(awk -v a="$sys_sum" 'BEGIN { printf "%.2f", a / 3 }')
+
+    case $bufsize in
+        1)     label="1 byte" ;;
+        128)   label="128 B" ;;
+        1024)  label="1 KiB" ;;
+        8192)  label="8 KiB" ;;
+        65536) label="64 KiB" ;;
+    esac
+
+    case $method in
+        A) name="read/write" ;;
+        B) name="read/write" ;;
+        C) name="fgetc/fputc" ;;
+        D) name="fread/fwrite" ;;
+    esac
+
+    printf '%-24s %8s %8s %8s %8s %8s %8s\n' \
+           "$method $name - $label" $runs "$mean" "$user_mean" "$sys_mean"
+done
+
+echo
+
+# scenario 10: all benchmark copies are identical to the source
+if [ "$bench_ok" -eq 1 ]; then
+    pass "Benchmark: all copies match the 20 MiB source"
+else
+    fail "Benchmark: all copies match the 20 MiB source"
+fi
+
+
 echo "===== Test Results ====="
 echo "Passed: $passed"
 echo "Failed: $failed"
