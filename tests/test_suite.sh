@@ -126,6 +126,79 @@ else
 fi
 
 
+# Test 8: hard link
+
+echo "hello link" > "$TEST_DIR/a.txt"
+
+run_shell "mylink $TEST_DIR/a.txt $TEST_DIR/b.txt" > /dev/null
+
+inode_a=$(stat -c %i "$TEST_DIR/a.txt")
+inode_b=$(stat -c %i "$TEST_DIR/b.txt")
+links_a=$(stat -c %h "$TEST_DIR/a.txt")
+
+# a hard link has the same inode and the link count becomes 2
+if [ "$inode_a" = "$inode_b" ] && [ "$links_a" -eq 2 ]; then
+    pass "Hard link: same inode and link count 2"
+else
+    fail "Hard link: same inode and link count 2"
+fi
+
+# Test 9: symbolic link and readlink
+
+run_shell "mysymlink $TEST_DIR/a.txt $TEST_DIR/s.txt" "myreadlink $TEST_DIR/s.txt" > "$TEST_DIR/readlink.txt"
+
+if [ -L "$TEST_DIR/s.txt" ] && grep -q "$TEST_DIR/a.txt" "$TEST_DIR/readlink.txt"; then
+    pass "Symbolic link: myreadlink prints the target"
+else
+    fail "Symbolic link: myreadlink prints the target"
+fi
+
+# Test 10: chmod
+
+run_shell "mychmod 640 $TEST_DIR/a.txt" > /dev/null
+
+mode=$(stat -c %a "$TEST_DIR/a.txt")
+
+if [ "$mode" = "640" ]; then
+    pass "mychmod: file mode is 640"
+else
+    fail "mychmod: file mode is 640"
+fi
+
+# Test 11: umask
+
+run_shell 'myumask 077' "echo hi > $TEST_DIR/masked.txt" \
+          'myumask 022' "echo hi > $TEST_DIR/unmasked.txt" > /dev/null
+
+masked=$(stat -c %a "$TEST_DIR/masked.txt")
+unmasked=$(stat -c %a "$TEST_DIR/unmasked.txt")
+
+# 0666 without the 077 mask is 600, without the 022 mask is 644
+if [ "$masked" = "600" ] && [ "$unmasked" = "644" ]; then
+    pass "myumask: new files get mode 600 and 644"
+else
+    fail "myumask: new files get mode 600 and 644"
+fi
+
+# Test 12: open, unlink and read
+
+echo "still readable after unlink" > "$TEST_DIR/u.txt"
+
+# open the file before unlinking it, fd 3 stays open
+exec 3< "$TEST_DIR/u.txt"
+
+run_shell "myunlink $TEST_DIR/u.txt" > /dev/null
+
+# the name is gone from the directory, but fd 3 can still read the data
+if [ ! -e "$TEST_DIR/u.txt" ] && cat <&3 | grep -q 'still readable after unlink'; then
+    pass "Open-unlink-read: open fd still reads after myunlink"
+else
+    fail "Open-unlink-read: open fd still reads after myunlink"
+fi
+
+exec 3<&-
+
+
 echo "===== Test Results ====="
 echo "Passed: $passed"
 echo "Failed: $failed"
