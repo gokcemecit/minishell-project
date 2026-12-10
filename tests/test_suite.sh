@@ -199,6 +199,90 @@ fi
 exec 3<&-
 
 
+# Test 13: benchmark, three-run time means for the E4 table
+
+# 20 MiB source file in the temp directory
+dd if=/dev/urandom of="$TEST_DIR/bench_src.bin" bs=1M count=20 status=none
+
+bench_ok=1
+
+echo
+echo "===== E4 Copy Performance (20 MiB source, time in seconds) ====="
+printf '%-24s %8s %8s %8s %8s %8s %8s\n' \
+       "Method / Buffer" "Run 1" "Run 2" "Run 3" "Mean" "User" "System"
+
+# method and buffer size pairs from the recommended E4 table, plus method C
+for bench_case in "A 1" "B 128" "B 1024" "B 8192" "B 65536" \
+                  "C 1" "D 128" "D 1024" "D 8192" "D 65536"; do
+    set -- $bench_case
+    method=$1
+    bufsize=$2
+    target="$TEST_DIR/bench_out_${method}.bin"
+    bench_cmd="mycat_bench $method $bufsize $TEST_DIR/bench_src.bin $target"
+
+    real_sum=0
+    user_sum=0
+    sys_sum=0
+    runs=""
+
+    for run in 1 2 3; do
+        # the time command writes "real user sys" to the time file
+        if [ -x /usr/bin/time ]; then
+            /usr/bin/time -f '%e %U %S' -o "$TEST_DIR/time.txt" \
+                sh -c "printf '%s\nexit\n' '$bench_cmd' | '$SHELL_BIN'" > /dev/null 2>&1
+        else
+            # fallback when /usr/bin/time is not installed: bash builtin time
+            TIMEFORMAT='%R %U %S'
+            { time sh -c "printf '%s\nexit\n' '$bench_cmd' | '$SHELL_BIN'" > /dev/null 2>&1 ; } \
+                2> "$TEST_DIR/time.txt"
+        fi
+
+        read real user sys < "$TEST_DIR/time.txt"
+
+        # every copy must have the same size and content as the source
+        if ! cmp -s "$TEST_DIR/bench_src.bin" "$target"; then
+            bench_ok=0
+        fi
+
+        runs="$runs $real"
+        real_sum=$(awk -v a="$real_sum" -v b="$real" 'BEGIN { printf "%.2f", a + b }')
+        user_sum=$(awk -v a="$user_sum" -v b="$user" 'BEGIN { printf "%.2f", a + b }')
+        sys_sum=$(awk -v a="$sys_sum" -v b="$sys" 'BEGIN { printf "%.2f", a + b }')
+    done
+
+    mean=$(awk -v a="$real_sum" 'BEGIN { printf "%.2f", a / 3 }')
+    user_mean=$(awk -v a="$user_sum" 'BEGIN { printf "%.2f", a / 3 }')
+    sys_mean=$(awk -v a="$sys_sum" 'BEGIN { printf "%.2f", a / 3 }')
+
+    case $bufsize in
+        1)     label="1 byte" ;;
+        128)   label="128 B" ;;
+        1024)  label="1 KiB" ;;
+        8192)  label="8 KiB" ;;
+        65536) label="64 KiB" ;;
+    esac
+
+    case $method in
+        A) name="read/write" ;;
+        B) name="read/write" ;;
+        C) name="fgetc/fputc" ;;
+        D) name="fread/fwrite" ;;
+    esac
+
+    printf '%-24s %8s %8s %8s %8s %8s %8s\n' \
+           "$method $name - $label" $runs "$mean" "$user_mean" "$sys_mean"
+done
+
+echo
+
+# scenario 10: all benchmark copies are identical to the source
+if [ "$bench_ok" -eq 1 ]; then
+    pass "Benchmark: all copies match the 20 MiB source"
+else
+    fail "Benchmark: all copies match the 20 MiB source"
+fi
+
+
 echo "===== Test Results ====="
 echo "Passed: $passed"
 echo "Failed: $failed"
