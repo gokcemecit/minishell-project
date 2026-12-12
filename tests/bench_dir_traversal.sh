@@ -33,7 +33,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 TEST_DIR="$(mktemp -d)" || exit 1
-trap 'rm -rf "$TEST_DIR"' EXIT
+trap 'chmod -R u+rwx "$TEST_DIR" 2>/dev/null || true; rm -rf "$TEST_DIR"' EXIT
 
 passed=0
 failed=0
@@ -83,27 +83,41 @@ static double elapsed_ms(const struct timespec *start,
 static int run_mydu_silent(int argc, char **argv)
 {
     int saved_stdout;
+    int saved_stderr;
     int devnull;
     int rc;
 
     fflush(stdout);
+    fflush(stderr);
     saved_stdout = dup(STDOUT_FILENO);
-    if (saved_stdout < 0) {
+    saved_stderr = dup(STDERR_FILENO);
+    if (saved_stdout < 0 || saved_stderr < 0) {
+        if (saved_stdout >= 0) {
+            close(saved_stdout);
+        }
+        if (saved_stderr >= 0) {
+            close(saved_stderr);
+        }
         return 1;
     }
     devnull = open("/dev/null", O_WRONLY);
     if (devnull < 0) {
         close(saved_stdout);
+        close(saved_stderr);
         return 1;
     }
     dup2(devnull, STDOUT_FILENO);
+    dup2(devnull, STDERR_FILENO);
     close(devnull);
 
     rc = mydu(argc, argv);
 
     fflush(stdout);
+    fflush(stderr);
     dup2(saved_stdout, STDOUT_FILENO);
+    dup2(saved_stderr, STDERR_FILENO);
     close(saved_stdout);
+    close(saved_stderr);
     return rc;
 }
 
@@ -111,6 +125,7 @@ int main(int argc, char **argv)
 {
     int runs;
     int no_track;
+    int allow_err;
     char *target;
     char *du_argv[4];
     int du_argc;
@@ -118,19 +133,21 @@ int main(int argc, char **argv)
     double sum = 0.0;
     double median;
     int i;
+    int rc;
 
     if (argc >= 2 && strcmp(argv[1], "--check") == 0) {
         return mydu(argc - 1, argv + 1);
     }
 
-    if (argc != 4) {
-        fprintf(stderr, "usage: bench_driver <runs> <0|1 no_track> <dir>\n");
+    if (argc != 5) {
+        fprintf(stderr, "usage: bench_driver <runs> <0|1 no_track> <0|1 allow_err> <dir>\n");
         return 2;
     }
 
     runs = atoi(argv[1]);
     no_track = atoi(argv[2]);
-    target = argv[3];
+    allow_err = atoi(argv[3]);
+    target = argv[4];
 
     if (runs <= 0) {
         fprintf(stderr, "runs must be positive\n");
@@ -150,7 +167,8 @@ int main(int argc, char **argv)
     }
 
     /* Warm-up run */
-    if (run_mydu_silent(du_argc, du_argv) != 0) {
+    rc = run_mydu_silent(du_argc, du_argv);
+    if (rc != 0 && !allow_err) {
         return 1;
     }
 
@@ -165,7 +183,8 @@ int main(int argc, char **argv)
         struct timespec t1;
 
         clock_gettime(CLOCK_MONOTONIC, &t0);
-        if (run_mydu_silent(du_argc, du_argv) != 0) {
+        rc = run_mydu_silent(du_argc, du_argv);
+        if (rc != 0 && !allow_err) {
             free(samples);
             return 1;
         }
@@ -226,59 +245,81 @@ build_tree() {
 }
 
 if [ -n "$CSV_OUT" ]; then
-    echo "experiment,depth,files,expected_bytes,mydu_median_ms,mydu_mean_ms,mydu_n_median_ms,mydu_n_mean_ms" > "$CSV_OUT"
+    echo "experiment,depth,files,dirs,errors,expected_bytes,mydu_median_ms,mydu_mean_ms,mydu_n_median_ms,mydu_n_mean_ms" > "$CSV_OUT"
 fi
 
 run_case() {
     local exp="$1"
     local depth="$2"
     local total_files="$3"
-    local tree_dir="$TEST_DIR/${exp}_d${depth}_f${total_files}"
+    local locked_dirs="${4:-0}"
+    local tree_dir="$TEST_DIR/${exp}_d${depth}_f${total_files}_e${locked_dirs}"
     local expected_bytes=$((total_files * 100))
+    local total_dirs=$((depth + 1 + locked_dirs))
+    local allow_err=0
     local actual_bytes
+    local err_count
     local stats_on
     local stats_off
     local med_on mean_on med_off mean_off
+    local k
 
     build_tree "$tree_dir" "$depth" "$total_files"
 
-    actual_bytes=$("$BENCH" --check "$tree_dir" | awk '{print $1}')
-    if [ "$actual_bytes" = "$expected_bytes" ]; then
-        pass "$exp depth=$depth files=$total_files exact bytes ($expected_bytes)"
-    else
-        fail "$exp depth=$depth files=$total_files exact bytes" \
-            "expected=$expected_bytes actual=$actual_bytes"
+    if [ "$locked_dirs" -gt 0 ]; then
+        allow_err=1
+        for k in $(seq 1 "$locked_dirs"); do
+            mkdir -p "$tree_dir/locked_$k"
+            printf 'secret' > "$tree_dir/locked_$k/s.dat"
+            chmod 000 "$tree_dir/locked_$k"
+        done
     fi
 
-    stats_on=$("$BENCH" "$RUNS" 0 "$tree_dir")
-    stats_off=$("$BENCH" "$RUNS" 1 "$tree_dir")
+    actual_bytes=$("$BENCH" --check "$tree_dir" 2>"$TEST_DIR/check.err" | awk '{print $1}')
+    err_count=$(wc -l < "$TEST_DIR/check.err" | tr -d ' ')
+    if [ "$actual_bytes" = "$expected_bytes" ] && [ "$err_count" = "$locked_dirs" ]; then
+        pass "$exp depth=$depth files=$total_files dirs=$total_dirs errors=$err_count exact bytes ($expected_bytes)"
+    else
+        fail "$exp depth=$depth files=$total_files dirs=$total_dirs" \
+            "expected_bytes=$expected_bytes actual_bytes=$actual_bytes expected_err=$locked_dirs actual_err=$err_count"
+    fi
+
+    stats_on=$("$BENCH" "$RUNS" 0 "$allow_err" "$tree_dir")
+    stats_off=$("$BENCH" "$RUNS" 1 "$allow_err" "$tree_dir")
     read -r med_on mean_on <<< "$stats_on"
     read -r med_off mean_off <<< "$stats_off"
 
-    printf '%-6s %-7s %-7s %-12s %-12s %-12s %-12s\n' \
-        "$exp" "$depth" "$total_files" "$med_on" "$mean_on" "$med_off" "$mean_off"
+    printf '%-6s %-6s %-6s %-6s %-7s %-12s %-12s %-12s %-12s\n' \
+        "$exp" "$depth" "$total_files" "$total_dirs" "$err_count" \
+        "$med_on" "$mean_on" "$med_off" "$mean_off"
 
     if [ -n "$CSV_OUT" ]; then
-        echo "$exp,$depth,$total_files,$expected_bytes,$med_on,$mean_on,$med_off,$mean_off" >> "$CSV_OUT"
+        echo "$exp,$depth,$total_files,$total_dirs,$err_count,$expected_bytes,$med_on,$mean_on,$med_off,$mean_off" >> "$CSV_OUT"
     fi
 
+    if [ "$locked_dirs" -gt 0 ]; then
+        chmod -R u+rwx "$tree_dir" 2>/dev/null || true
+    fi
     rm -rf "$tree_dir"
 }
 
 echo ""
 echo "===== Experiment E2: mydu Traversal Time (runs=$RUNS, CLOCK_MONOTONIC) ====="
-printf '%-6s %-7s %-7s %-12s %-12s %-12s %-12s\n' \
-    "Exp" "Depth" "Files" "mydu med(ms)" "mydu avg(ms)" "mydu-n med" "mydu-n avg"
+printf '%-6s %-6s %-6s %-6s %-7s %-12s %-12s %-12s %-12s\n' \
+    "Exp" "Depth" "Files" "Dirs" "Errors" "mydu med(ms)" "mydu avg(ms)" "mydu-n med" "mydu-n avg"
 
 echo "--- E2a: Varying Depth (fixed 200 files) ---"
 for d in 1 5 10 25 50 100 200; do
-    run_case "E2a" "$d" 200
+    run_case "E2a" "$d" 200 0
 done
 
 echo "--- E2b: Varying File Count (fixed depth 10) ---"
 for n in 100 500 1000 2500; do
-    run_case "E2b" 10 "$n"
+    run_case "E2b" 10 "$n" 0
 done
+
+echo "--- E2c: Error Handling (depth 10, 200 files, 3 unreadable dirs) ---"
+run_case "E2c" 10 200 3
 
 echo ""
 echo "===== Benchmark Test Results ====="

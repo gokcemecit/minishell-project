@@ -282,6 +282,111 @@ else
     fail "Benchmark: all copies match the 20 MiB source"
 fi
 
+# ---------------------------------------------------------------------------
+# Module 2 (Student 2): myls -F and mydu / mydu -n integration via minishell
+# ---------------------------------------------------------------------------
+
+# Test 14 (Scenario 6): myls -F classification and sorted output
+LS_DIR="$TEST_DIR/m2_ls"
+mkdir -p "$LS_DIR/sub_dir"
+printf 'plain\n' > "$LS_DIR/plain.txt"
+printf 'hidden\n' > "$LS_DIR/.hidden"
+printf '#!/bin/sh\n' > "$LS_DIR/run.sh"
+chmod +x "$LS_DIR/run.sh"
+ln -s plain.txt "$LS_DIR/link_file"
+ln -s sub_dir "$LS_DIR/link_dir"
+ln -s nonexistent_target "$LS_DIR/link_broken"
+
+expected_ls=$(printf '%s\n' \
+    "link_broken@" \
+    "link_dir@" \
+    "link_file@" \
+    "plain.txt" \
+    "run.sh*" \
+    "sub_dir/")
+
+actual_ls=$(run_shell "myls -F $LS_DIR" | sed 's/^minishell> //' | sed '/^$/d')
+
+if [ "$actual_ls" = "$expected_ls" ]; then
+    pass "myls -F: sorted classification of file, dir (/), symlink (@), exec (*)"
+else
+    fail "myls -F: sorted classification of file, dir (/), symlink (@), exec (*)"
+fi
+
+# Test 15 (Scenario 7a): mydu nested tree, hidden files, and symlink cycle safety
+DU_TREE="$TEST_DIR/m2_du_tree"
+mkdir -p "$DU_TREE/sub1/sub2"
+dd if=/dev/zero of="$DU_TREE/root.bin" bs=1 count=100 status=none
+dd if=/dev/zero of="$DU_TREE/.hidden.bin" bs=1 count=50 status=none
+dd if=/dev/zero of="$DU_TREE/sub1/a.bin" bs=1 count=200 status=none
+dd if=/dev/zero of="$DU_TREE/sub1/sub2/b.bin" bs=1 count=150 status=none
+ln -s "$DU_TREE" "$DU_TREE/sub1/sub2/loop_root"
+ln -s "$DU_TREE/root.bin" "$DU_TREE/link_root"
+
+du_tree_out=$(run_shell "mydu $DU_TREE" | sed 's/^minishell> //' | sed '/^$/d')
+du_tree_bytes=$(printf '%s\n' "$du_tree_out" | awk '{print $1}')
+
+if [ "$du_tree_bytes" = "500" ]; then
+    pass "mydu: nested tree total (500 bytes), skipping . / .. and symlink cycles"
+else
+    fail "mydu: nested tree total (500 bytes), skipping . / .. and symlink cycles"
+fi
+
+# Test 16 (Scenario 7b + E3): mydu vs mydu -n on trees with and without hard links
+DU_NO_HL="$TEST_DIR/m2_no_hl"
+mkdir -p "$DU_NO_HL/sub"
+dd if=/dev/zero of="$DU_NO_HL/f1.bin" bs=1024 count=4 status=none
+
+DU_HL="$TEST_DIR/m2_hl"
+mkdir -p "$DU_HL/d1/d2" "$DU_HL/d3"
+dd if=/dev/zero of="$DU_HL/orig.bin" bs=1024 count=4 status=none
+ln "$DU_HL/orig.bin" "$DU_HL/link1.bin"
+ln "$DU_HL/orig.bin" "$DU_HL/d1/link2.bin"
+ln "$DU_HL/orig.bin" "$DU_HL/d1/d2/link3.bin"
+ln "$DU_HL/orig.bin" "$DU_HL/d3/link4.bin"
+
+no_hl_on=$(run_shell "mydu $DU_NO_HL" | sed 's/^minishell> //' | sed '/^$/d')
+no_hl_off=$(run_shell "mydu -n $DU_NO_HL" | sed 's/^minishell> //' | sed '/^$/d')
+hl_on=$(run_shell "mydu $DU_HL" | sed 's/^minishell> //' | sed '/^$/d')
+hl_off=$(run_shell "mydu -n $DU_HL" | sed 's/^minishell> //' | sed '/^$/d')
+
+if [ "$no_hl_on" = "$(printf '4096 bytes (4.00 KiB)\t%s' "$DU_NO_HL")" ] &&
+   [ "$no_hl_off" = "$(printf '4096 bytes (4.00 KiB)\t%s' "$DU_NO_HL")" ] &&
+   [ "$hl_on" = "$(printf '4096 bytes (4.00 KiB)\t%s' "$DU_HL")" ] &&
+   [ "$hl_off" = "$(printf '20480 bytes (20.00 KiB)\t%s' "$DU_HL")" ]; then
+    pass "mydu / mydu -n: inode tracking ON vs OFF on trees with and without hard links"
+else
+    fail "mydu / mydu -n: inode tracking ON vs OFF on trees with and without hard links"
+fi
+
+# Test 17: mydu bounded DIR* streams under low FD limit and error continuation
+DU_DEEP="$TEST_DIR/m2_deep"
+cur="$DU_DEEP"
+mkdir -p "$cur"
+for i in $(seq 1 60); do
+    cur="$cur/d"
+    mkdir "$cur"
+    printf '0123456789' > "$cur/f.txt"
+done
+
+deep_bytes=$( (ulimit -n 20 && run_shell "mydu $DU_DEEP") | sed 's/^minishell> //' | sed '/^$/d' | awk '{print $1}')
+
+DU_ERR="$TEST_DIR/m2_err"
+mkdir -p "$DU_ERR/good_a" "$DU_ERR/locked" "$DU_ERR/good_b"
+dd if=/dev/zero of="$DU_ERR/good_a/a.bin" bs=1 count=120 status=none
+dd if=/dev/zero of="$DU_ERR/locked/secret.bin" bs=1 count=500 status=none
+dd if=/dev/zero of="$DU_ERR/good_b/b.bin" bs=1 count=180 status=none
+chmod 000 "$DU_ERR/locked"
+
+err_bytes=$(run_shell "mydu $DU_ERR" 2>"$TEST_DIR/m2_mydu.err" | sed 's/^minishell> //' | sed '/^$/d' | awk '{print $1}')
+chmod 755 "$DU_ERR/locked"
+
+if [ "$deep_bytes" = "600" ] && [ "$err_bytes" = "300" ] && [ -s "$TEST_DIR/m2_mydu.err" ]; then
+    pass "mydu: bounded DIR* streams (depth=60, ulimit -n 20) and continue after error"
+else
+    fail "mydu: bounded DIR* streams (depth=60, ulimit -n 20) and continue after error"
+fi
+
 
 echo "===== Test Results ====="
 echo "Passed: $passed"
