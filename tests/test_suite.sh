@@ -13,6 +13,8 @@ TEST_DIR=$(mktemp -d) || exit 1
 
 trap 'rm -rf "$TEST_DIR"' EXIT
 
+cd "$TEST_DIR" || exit 1
+
 passed=0
 failed=0
 
