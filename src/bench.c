@@ -210,6 +210,8 @@ int mycat_bench(int argc, char **argv)
     char method;
     long bufsize;
     int rc;
+    char *end;
+    struct stat st_src, st_dst;
 
     if (argc != 5) {
         fprintf(stderr, "usage: mycat_bench <A|B|C|D> <bufsize> <source> <target>\n");
@@ -220,9 +222,18 @@ int mycat_bench(int argc, char **argv)
         fprintf(stderr, "mycat_bench: unknown method: %s\n", argv[1]);
         return -1;
     }
-    bufsize = strtol(argv[2], NULL, 10);
-    if (bufsize <= 0) {
+    /* the buffer size must be a positive number with no extra characters */
+    errno = 0;
+    bufsize = strtol(argv[2], &end, 10);
+    if (end == argv[2] || *end != '\0' || errno == ERANGE || bufsize <= 0) {
         fprintf(stderr, "mycat_bench: invalid buffer size: %s\n", argv[2]);
+        return -1;
+    }
+
+    /* copying a file onto itself would empty it when the target is opened with O_TRUNC / "wb" */
+    if (stat(argv[3], &st_src) == 0 && stat(argv[4], &st_dst) == 0 &&
+        st_src.st_dev == st_dst.st_dev && st_src.st_ino == st_dst.st_ino) {
+        fprintf(stderr, "mycat_bench: source and target are the same file\n");
         return -1;
     }
 

@@ -119,3 +119,12 @@ bash tests/bench_dir_traversal.sh
 | Total | 53 | 0 |
 
 The project compiles without warnings using `-Wall`, `-Wextra` and `-Wpedantic`.
+
+## Known Limitations
+
+- No pipes (`|`): `|` is passed to the command as a normal argument.
+- No background jobs (`&`): `&` is passed to the command as a normal argument.
+- No command chaining (`;`, `&&`, `||`): each line runs a single command.
+- No wildcard/glob expansion (`*`, `?`) and no environment variable expansion (`$HOME`, `$?`).
+- No `cd` builtin, so the working directory cannot be changed from inside the shell.
+- Redirection (`>`, `>>`, `<`, `2>`, `>&`) works only for external commands, not for the builtin commands (`myls`, `mydu`, `mylink`, ...).
