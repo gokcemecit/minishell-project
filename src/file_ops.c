@@ -59,12 +59,22 @@ int myreadlink(int argc, char **argv)
 int mychmod(int argc, char **argv)
 {
     mode_t mode;
+    char *end;
+    long value;
 
     if (argc != 3) {
         fprintf(stderr, "usage: mychmod <octal-mode> <file>\n");
         return -1;
     }
-    mode = (mode_t)strtol(argv[1], NULL, 8);
+    /* the mode must contain only octal digits and be in range 0..07777 */
+    errno = 0;
+    value = strtol(argv[1], &end, 8);
+    if (argv[1][0] < '0' || argv[1][0] > '7' || *end != '\0' ||
+        errno == ERANGE || value > 07777) {
+        fprintf(stderr, "mychmod: invalid octal mode: %s\n", argv[1]);
+        return -1;
+    }
+    mode = (mode_t)value;
     if (chmod(argv[2], mode) == -1) {
         perror_path("mychmod", argv[2]);
         return -1;
@@ -75,6 +85,8 @@ int mychmod(int argc, char **argv)
 int myumask(int argc, char **argv)
 {
     mode_t old;
+    char *end;
+    long value;
 
     if (argc == 1) {
         old = umask(0);
@@ -86,7 +98,15 @@ int myumask(int argc, char **argv)
         fprintf(stderr, "usage: myumask [octal-mask]\n");
         return -1;
     }
-    old = umask((mode_t)strtol(argv[1], NULL, 8));
+    /* the mask must contain only octal digits and be in range 0..0777 */
+    errno = 0;
+    value = strtol(argv[1], &end, 8);
+    if (argv[1][0] < '0' || argv[1][0] > '7' || *end != '\0' ||
+        errno == ERANGE || value > 0777) {
+        fprintf(stderr, "myumask: invalid octal mask: %s\n", argv[1]);
+        return -1;
+    }
+    old = umask((mode_t)value);
     printf("old umask: %04o\n", (unsigned int)old);
     return 0;
 }
